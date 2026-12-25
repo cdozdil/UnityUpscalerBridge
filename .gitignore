@@ -12,5 +12,8 @@ mvrebuild_cs.h
 mvrebuild_late_cs.h
 srgbencode_cs.h
 boxmotion_cs.h
+objmotion_cs.h
+flipcopy_cs.h
+rectify_cs.h
 __pycache__/
 restorealpha_cs.h

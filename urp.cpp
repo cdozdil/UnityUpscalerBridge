@@ -490,12 +490,12 @@ static void RememberAdditional(void* camera, void* additional)
 }
 
 // Element 0 of a Matrix4x4[] (fields m00 m10 m20 m30 m01 ...: column by column) as rows and columns.
-static bool ReadMatrix(const uint8_t* persistent, size_t field, Mat4 out)
+static bool ReadMatrix(const uint8_t* persistent, size_t field, Mat4 out, unsigned index = 0)
 {
     auto* array = *reinterpret_cast<uint8_t* const*>(persistent + field);
-    if (!array || *reinterpret_cast<const uintptr_t*>(array + kArrayLength) < 1)
+    if (!array || *reinterpret_cast<const uintptr_t*>(array + kArrayLength) <= index)
         return false;
-    auto* m = reinterpret_cast<const float*>(array + kArrayData);
+    auto* m = reinterpret_cast<const float*>(array + kArrayData) + 16 * index;
     for (int r = 0; r < 4; r++)
         for (int c = 0; c < 4; c++)
             out[r][c] = m[c * 4 + r];
@@ -757,6 +757,42 @@ static struct
 // Main thread: a base camera without post-processing given post-processing for TAA alone (HookedUpdateVolumeFramework)
 static void* g_taaOnlyCamera;
 
+// --- URP 17 TAA on a camera without post-processing (Beat Saber) ---
+// How it works: docs/DESIGN.md, "URP 17 TAA without post-processing (Beat Saber, VR)".
+static struct
+{
+    const MethodInfo* resolveController; // MainEffectRendererFeature.ResolveController(Camera)
+    PassFn origMv, origBloom, origPlain;
+    size_t mvCamera, mvDepth; // MotionVectorRenderPass.PassData
+    size_t bloomColor;        // MainEffectPostRenderPass.PassData.activeColorTexture
+    size_t descSlices;        // RenderTextureDescriptor.volumeDepth (2: both eyes in one texture array)
+    // Upscaling in VR from the game's own resolution slider (its render scale): URP's final blit into the eye texture
+    PassFn origFinal;
+    size_t finalSrc, finalSrgb; // FinalBlitPass.PassData.source / requireSrgbConversion
+    size_t finalCmd, finalWrapped;
+    size_t cdScale;                                    // UniversalCameraData.renderScale
+    size_t taaMipBias;                                 // TemporalAA.Settings.m_MipBias, optional
+    void (*origSetScale)(float, const MethodInfo*);    // XRSystem.SetRenderScale
+    bool finalReady;
+    bool upscale;        // main thread: this camera renders smaller and is upscaled at the final blit
+    uint8_t* shrunk;     // main thread: camera data whose size was scaled this frame
+    ULONGLONG lastTick;  // main thread: last time a camera of ours was granted TAA
+    size_t mvCmd, mvWrapped, bloomCmd, bloomWrapped, plainCmd, plainWrapped;
+    bool installed;
+    void* camera;  // main thread: the camera being set up and rendered, while it is one of these
+    uint8_t* cd;   // its camera data
+    bool captured; // main thread: its depth and motion vectors captured in the graph being executed
+} g_postless;
+
+// Main thread: a camera Beat Saber's MainEffect draws its bloom for (an enabled MainEffectController on it).
+static bool PostlessCamera(void* camera)
+{
+    if (!g_postless.installed || !camera || g_disabled || !g_opt.taa || !D3D11Renderer())
+        return false;
+    auto resolve = reinterpret_cast<void* (*)(void*, const MethodInfo*)>(Code(g_postless.resolveController));
+    return resolve(camera, g_postless.resolveController) != nullptr;
+}
+
 static bool CompatSeen();
 static void CompatCameraCreated(void* frameData, uint8_t* cd);
 static bool CompatUpscaleReady();
@@ -796,11 +832,19 @@ static uint8_t* CreateCameraDataBody(void* frameData, void* camera, void* additi
     if (cd && *reinterpret_cast<void**>(cd + g_urp.camera) == camera)
         RememberAdditional(camera, additionalData);
     auto field = [&](size_t offset) { return reinterpret_cast<int*>(cd + offset); };
-    if (cd && force && *field(g_urpForce.type) == kCameraGame)
+    // URP runs TAA inside post-processing: a camera without it is left as it is (forcing only cost it its MSAA),
+    // unless it is one the bridge resolves itself (Beat Saber's).
+    auto* extra = static_cast<uint8_t*>(additionalData);
+    bool post = extra && (extra[g_urpForce.ownPost] || camera == g_taaOnlyCamera);
+    bool postless = cd && force && !post && *field(g_urpForce.type) == kCameraGame && PostlessCamera(camera);
+    if (cd && force && *field(g_urpForce.type) == kCameraGame && (post || postless))
     {
         DropMsaa(field(g_urpForce.msaa));
         *field(g_urpForce.aa) = kUrpTaa;
     }
+    if (cd)
+        g_postless.camera = postless ? camera : nullptr, g_postless.cd = postless ? cd : nullptr,
+        g_postless.captured = false, g_postless.upscale = false, g_postless.shrunk = nullptr;
     if (cd)
         CompatCameraCreated(frameData, cd);
     return cd;
@@ -1312,6 +1356,80 @@ static bool IsStackOverlay(void* camera)
            std::find(std::begin(g_stack.overlays), std::end(g_stack.overlays), camera) != std::end(g_stack.overlays);
 }
 
+// VR (both eyes in one texture array) with the game's resolution slider below 1: the eye textures stay at full size
+// (XRSystem.SetRenderScale held at 1) and the camera's own size is scaled here, on the first IsTemporalAAEnabled of
+// its setup (CalculateJitterMatrix, after UpdateCameraData copied the eye texture's size, before the jitter and every
+// texture is sized from it). URP's final blit then stretches it into the eye texture, and NGX overwrites that.
+static void PostlessShrink(uint8_t* cd)
+{
+    if (g_postless.shrunk == cd || !g_postless.finalReady || g_postless.descSlices == kNoField)
+        return;
+    g_postless.shrunk = cd;
+    float scale = ClampRenderScale(g_opt.urpRenderScale); // the bridge's slider (the game's own stops at 0.8)
+    int slices = *reinterpret_cast<const int*>(cd + g_urp.desc + g_postless.descSlices);
+    bool upscale = slices >= 2 && scale < 0.99f && !g_disabled;
+    // Textures pick the mips of the output size (mipbias.cpp); URP's own global bias (for shaders built on its sampling
+    // macros) comes from the TAA settings' mip bias in VR.
+    float bias = upscale ? log2f(scale) : 0.0f;
+    if (MipBiasReady())
+        MipBiasUpdate(bias);
+    if (!upscale)
+        return;
+    if (g_postless.taaMipBias != kNoField)
+        *reinterpret_cast<float*>(cd + g_urp.taaSettings + g_postless.taaMipBias) = bias;
+    auto* w = reinterpret_cast<int*>(cd + g_urp.desc + g_urp.descW);
+    auto* h = reinterpret_cast<int*>(cd + g_urp.desc + g_urp.descH);
+    int fw = *w, fh = *h;
+    *w = (std::max)(1, static_cast<int>(lroundf(static_cast<float>(fw) * scale)));
+    *h = (std::max)(1, static_cast<int>(lroundf(static_cast<float>(fh) * scale)));
+    g_postless.upscale = true;
+    static float loggedScale; // main thread
+    if (loggedScale != scale && (loggedScale = scale) != 0.0f)
+        Log("URP TAA without post-processing: render scale %.2f (UrpRenderScale): rendering %dx%d per eye, upscaled to "
+            "%dx%d at the final blit (eye textures kept at full size)",
+            scale, *w, *h, fw, fh);
+}
+
+// Main thread: the XR display's render-target scale (the game's resolution slider, which URP sets again for every
+// camera), held at 1 while the bridge upscales from its own UrpRenderScale: the bridge's scale replaces the game's.
+static void HookedSetRenderScale(float scale, const MethodInfo* method)
+{
+    bool hold = scale != 1.0f && g_opt.urpRenderScale < 0.99f && g_postless.finalReady && !g_disabled && g_opt.taa &&
+                g_opt.forceTaa && g_postless.lastTick && GetTickCount64() - g_postless.lastTick < 2000;
+    static bool logged; // main thread
+    if (hold && !logged && (logged = true))
+        Log("URP TAA without post-processing: XR eye textures kept at full size (the game asked for %.2f)", scale);
+    g_postless.origSetScale(hold ? 1.0f : scale, method);
+    // The game sets XRSettings.eyeTextureResolutionScale too (the same display scale as far as Unity documents it;
+    // held here as well in case it is not). Without the hold URP's next call puts the game's value back.
+    static const Managed getEye = FindManaged("UnityEngine.XR", "XRSettings", "get_eyeTextureResolutionScale", 0,
+                                              "UnityEngine.XR.XRSettings::get_eyeTextureResolutionScale");
+    static const Managed setEye = FindManaged("UnityEngine.XR", "XRSettings", "set_eyeTextureResolutionScale", 1,
+                                              "UnityEngine.XR.XRSettings::set_eyeTextureResolutionScale");
+    if (hold && getEye.found() && setEye.found() && CallManaged<float>(getEye) != 1.0f)
+        CallManaged<void>(setEye, 1.0f);
+}
+
+// Beat Saber's camera: TAA mode and one sample (CreateCameraDataBody), a base camera on URP's own renderer (motion
+// vectors), its TAA history allocated. Then URP jitters it and renders motion vectors and the depth texture for it,
+// though it has no post-processing to run TAA in.
+static bool PostlessGrant(const uint8_t* cd)
+{
+    if (*reinterpret_cast<const int*>(cd + g_stack.aa) != kUrpTaa || *reinterpret_cast<const int*>(cd + g_stack.msaa) > 1 ||
+        !*reinterpret_cast<void* const*>(cd + g_stack.history) ||
+        *reinterpret_cast<const int*>(cd + g_stack.renderType) != kRenderTypeBase)
+        return false;
+    auto* renderer = *reinterpret_cast<uint8_t* const*>(cd + g_stack.renderer);
+    if (!renderer || ObjectClass(renderer) != g_stack.universalRenderer)
+        return false;
+    static bool logged; // main thread
+    if (!logged && (logged = true))
+        Log("URP TAA without post-processing: camera %p gets jitter and motion vectors (TAA allowed)", g_postless.camera);
+    g_postless.lastTick = GetTickCount64();
+    PostlessShrink(const_cast<uint8_t*>(cd));
+    return true;
+}
+
 static bool HookedIsTemporalAAEnabled(uint8_t* cd, const MethodInfo* method)
 {
     bool on = g_stack.orig(cd, method);
@@ -1334,6 +1452,8 @@ static bool HookedIsTemporalAAEnabled(uint8_t* cd, const MethodInfo* method)
         if (cd[g_stack.post])
             g_stack.postOverlayBase = g_stack.baseCamera;
     }
+    if (!on && cd == g_postless.cd && PostlessGrant(cd))
+        return true;
     if (on || type != kRenderTypeBase || !g_opt.urpStackTaa || !g_opt.taa || g_stack.broken)
         return on;
     if (*reinterpret_cast<int*>(cd + g_stack.aa) != kUrpTaa || !cd[g_stack.post] ||
@@ -1623,6 +1743,184 @@ static void InstallUrpOverlayUi()
     Log("URP stacked UI at output size: %s", ok ? "available (UrpOverlayUi)" : "unavailable");
 }
 
+// --- URP 17 TAA without post-processing: the passes (state and camera choice above CreateCameraDataBody) ---
+// Lambdas in a class's <>c told apart by pass-data and graph-context types (one pass data, two kinds of pass).
+static const MethodInfo* FindPassWith(void* owner, const char* dataClass, const char* contextClass)
+{
+    void* iter = nullptr;
+    while (void* nested = il2cpp.classGetNestedTypes(owner, &iter))
+    {
+        if (strcmp(il2cpp.classGetName(nested), "<>c") != 0)
+            continue;
+        void* methods = nullptr;
+        while (const MethodInfo* m = il2cpp.classGetMethods(nested, &methods))
+            if (il2cpp.methodGetParamCount(m) == 2 &&
+                !strcmp(il2cpp.classGetName(il2cpp.classFromType(il2cpp.methodGetParam(m, 0))), dataClass) &&
+                !strcmp(il2cpp.classGetName(il2cpp.classFromType(il2cpp.methodGetParam(m, 1))), contextClass))
+                return m;
+    }
+    return nullptr;
+}
+
+// Main thread: the moving objects' motion for the camera's views (eyes), from URP's per-view matrices; null if none.
+static const ObjectMotion* PostlessObjectMotion(void* camera)
+{
+    static ObjectMotion motion; // main thread; copied into the capture event's job
+    if (!MoverMotionAvailable() || !g_mvData.ok || !g_postless.cd)
+        return nullptr;
+    void* additional = nullptr;
+    for (const auto& s : g_mvData.seen)
+        if (s.camera == camera)
+            additional = s.additional;
+    auto* persistent =
+        additional ? *reinterpret_cast<uint8_t**>(static_cast<uint8_t*>(additional) + g_mvData.persistent) : nullptr;
+    int depth = g_postless.descSlices != kNoField
+                    ? *reinterpret_cast<const int*>(g_postless.cd + g_urp.desc + g_postless.descSlices)
+                    : 1;
+    unsigned views = depth >= 2 ? 2u : 1u;
+    Mat4 p[2], v[2], pp[2], pv[2];
+    for (unsigned i = 0; i < views; i++)
+        if (!persistent || !ReadMatrix(persistent, g_mvData.proj, p[i], i) ||
+            !ReadMatrix(persistent, g_mvData.view, v[i], i) || !ReadMatrix(persistent, g_mvData.prevProj, pp[i], i) ||
+            !ReadMatrix(persistent, g_mvData.prevView, pv[i], i))
+            return nullptr;
+    return FillObjectMotion(motion, views, p, v, pp, pv) ? &motion : nullptr;
+}
+
+// URP's motion-vector pass for the camera: depth and motion vectors copied out per slice once it has drawn.
+static void HookedPostlessMv(void* self, uint8_t* data, uint8_t* ctx, const MethodInfo* method)
+{
+    g_postless.origMv(self, data, ctx, method);
+    void* camera = data ? *reinterpret_cast<void**>(data + g_postless.mvCamera) : nullptr;
+    if (!g_postless.cd || !camera || camera != g_postless.camera || g_disabled)
+        return;
+    void* cmd = ContextCmd(ctx, g_postless.mvCmd, g_postless.mvWrapped);
+    void* depth = HandleNative(data + g_postless.mvDepth);
+    if (cmd && depth)
+        IssueSliceCaptureEvent(cmd, camera, depth, PostlessObjectMotion(camera)), g_postless.captured = true;
+    static bool logged; // main thread
+    if (!logged && (logged = true))
+        Log("URP TAA without post-processing: motion-vector pass ran for camera %p (cmd %p, depth %p)", camera, cmd,
+            depth);
+}
+
+// Before MainEffect's bloom (or its plain pass): NGX resolves the camera colour in place, slice by slice.
+static void PostlessResolve(void* cmd, void* color, const char* pass)
+{
+    if (!g_postless.captured || !g_postless.cd || g_disabled || !cmd || g_postless.upscale)
+        return; // upscaling: NGX at the final blit instead, after the game's bloom
+    g_postless.captured = false;
+    Frame* f = CameraFrame(g_postless.cd, false, "URP TAA (no post-processing)");
+    if (!f)
+        return;
+    f->slices = true, f->color = color;
+    static bool logged; // main thread
+    if (!logged && (logged = true))
+        Log("URP TAA without post-processing: NGX before MainEffect's %s pass, %ux%u, colour %s", pass, f->init.inW,
+            f->init.inH, color ? "from its pass data" : "its bound render target");
+    IssueNgxEvent(cmd, f);
+}
+
+static void HookedPostlessBloom(void* self, uint8_t* data, uint8_t* ctx, const MethodInfo* method)
+{
+    if (g_postless.captured && data)
+        PostlessResolve(ContextCmd(ctx, g_postless.bloomCmd, g_postless.bloomWrapped),
+                        HandleNative(data + g_postless.bloomColor), "bloom");
+    g_postless.origBloom(self, data, ctx, method);
+}
+
+static void HookedPostlessPlain(void* self, uint8_t* data, uint8_t* ctx, const MethodInfo* method)
+{
+    if (g_postless.captured)
+        PostlessResolve(ContextCmd(ctx, g_postless.plainCmd, g_postless.plainWrapped), nullptr, "plain");
+    g_postless.origPlain(self, data, ctx, method);
+}
+
+// URP's final blit into the eye texture: it runs (a stretched image if NGX cannot), then NGX upscales the camera's
+// frame into each eye's slice over it.
+static void HookedPostlessFinal(void* self, uint8_t* data, uint8_t* ctx, const MethodInfo* method)
+{
+    g_postless.origFinal(self, data, ctx, method);
+    if (!g_postless.upscale || !g_postless.captured || !g_postless.cd || g_disabled || !data)
+        return;
+    g_postless.captured = false;
+    static bool srgbLogged; // main thread
+    if (data[g_postless.finalSrgb])
+    {
+        if (!srgbLogged && (srgbLogged = true))
+            Log("URP TAA without post-processing: the final blit converts to sRGB, upscaling left to URP");
+        return;
+    }
+    void* cmd = ContextCmd(ctx, g_postless.finalCmd, g_postless.finalWrapped);
+    Frame* f = cmd ? CameraFrame(g_postless.cd, true, "URP TAA upscale (no post-processing)") : nullptr;
+    if (!f)
+        return;
+    // The frame and the eye texture have opposite UV origins: URP's blit flips between them (GetFinalBlitScaleBias).
+    f->slices = true, f->color = HandleNative(data + g_postless.finalSrc), f->boundOutput = true, f->flipOutput = true;
+    static bool logged; // main thread
+    if (!logged && (logged = true))
+        Log("URP TAA without post-processing: NGX at the final blit, %ux%u -> %ux%u", f->init.inW, f->init.inH,
+            f->init.outW, f->init.outH);
+    IssueNgxEvent(cmd, f);
+}
+
+static void InstallPostlessUpscale()
+{
+    void* finalPass = FindClass("UnityEngine.Rendering.Universal.Internal", "FinalBlitPass");
+    void* xr = FindClass("UnityEngine.Experimental.Rendering", "XRSystem");
+    const MethodInfo* final = finalPass ? FindPass(finalPass, "PassData") : nullptr;
+    const MethodInfo* setScale = xr ? il2cpp.methodFromName(xr, "SetRenderScale", 1) : nullptr;
+    bool ok = final && setScale && g_postless.descSlices != kNoField;
+    void* data = final ? il2cpp.classFromType(il2cpp.methodGetParam(final, 0)) : nullptr;
+    g_postless.finalSrc = FieldOffset(data, "source", false, ok);
+    g_postless.finalSrgb = FieldOffset(data, "requireSrgbConversion", false, ok);
+    g_postless.cdScale = FieldOffset(FindClass("UnityEngine.Rendering.Universal", "UniversalCameraData"), "renderScale",
+                                     false, ok);
+    ResolveContext(final ? il2cpp.classFromType(il2cpp.methodGetParam(final, 1)) : nullptr, g_postless.finalCmd,
+                   g_postless.finalWrapped, ok);
+    ok = ok && Hook(final, reinterpret_cast<void*>(&HookedPostlessFinal), &g_postless.origFinal) &&
+         Hook(setScale, reinterpret_cast<void*>(&HookedSetRenderScale), &g_postless.origSetScale);
+    g_postless.taaMipBias =
+        OptionalOffset(FieldClass(FindClass("UnityEngine.Rendering.Universal", "UniversalCameraData"), "taaSettings"),
+                       "m_MipBias", true);
+    g_postless.finalReady = ok;
+    Log("URP TAA without post-processing, upscaling in VR (UrpRenderScale): %s", ok ? "available" : "unavailable");
+    if (ok)
+        InstallMipBias();
+}
+
+static void InstallUrpPostless()
+{
+    void* feature = FindClass("", "MainEffectRendererFeature");
+    void* post = FindClass("", "MainEffectPostRenderPass");
+    if (!feature || !post)
+        return; // not Beat Saber
+    void* mvPass = FindClass("UnityEngine.Rendering.Universal", "MotionVectorRenderPass");
+    g_postless.resolveController = il2cpp.methodFromName(feature, "ResolveController", 1);
+    const MethodInfo* mv = mvPass ? FindPass(mvPass, "PassData") : nullptr;
+    const MethodInfo* bloom = FindPassWith(post, "PassData", "UnsafeGraphContext");
+    const MethodInfo* plain = FindPassWith(post, "PassData", "RasterGraphContext");
+    bool ok = g_stack.installed && g_urpForce.hooked && g_postless.resolveController &&
+              !IsStub(g_postless.resolveController) && mv && bloom && plain;
+    auto param = [](const MethodInfo* m, uint32_t i) { return m ? il2cpp.classFromType(il2cpp.methodGetParam(m, i)) : nullptr; };
+    g_postless.mvCamera = FieldOffset(param(mv, 0), "camera", false, ok);
+    g_postless.mvDepth = FieldOffset(param(mv, 0), "cameraDepth", false, ok);
+    g_postless.bloomColor = FieldOffset(param(bloom, 0), "activeColorTexture", false, ok);
+    ResolveContext(param(mv, 1), g_postless.mvCmd, g_postless.mvWrapped, ok);
+    ResolveContext(param(bloom, 1), g_postless.bloomCmd, g_postless.bloomWrapped, ok);
+    ResolveContext(param(plain, 1), g_postless.plainCmd, g_postless.plainWrapped, ok);
+    ok = ok && Hook(mv, reinterpret_cast<void*>(&HookedPostlessMv), &g_postless.origMv) &&
+         Hook(bloom, reinterpret_cast<void*>(&HookedPostlessBloom), &g_postless.origBloom) &&
+         Hook(plain, reinterpret_cast<void*>(&HookedPostlessPlain), &g_postless.origPlain);
+    g_postless.descSlices =
+        OptionalOffset(FindClass("UnityEngine", "RenderTextureDescriptor"), "<volumeDepth>k__BackingField", true);
+    g_postless.installed = ok;
+    Log("URP TAA without post-processing (Beat Saber's MainEffect): %s",
+        ok ? "available (ForceTaa; D3D11, VR eyes one by one)" : "unavailable");
+    if (ok)
+        InstallMoverMotion(), InstallPostlessUpscale();
+}
+
 void InstallUrpHooks()
 {
     const char* ns = "UnityEngine.Rendering.Universal";
@@ -1667,6 +1965,8 @@ void InstallUrpHooks()
         InstallUrp17Compat(cameraData);
     if (graph || g_compat.installed)
         InstallUrpStackTaa(cameraData, false), InstallUrpOverlayUi();
+    if (graph)
+        InstallUrpPostless();
 }
 
 bool UrpStpHooked() { return g_stp.origRecord != nullptr; }
@@ -1684,4 +1984,5 @@ bool UrpUpscaleAvailable()
     bool other = renderer == kRendererD3D12 || renderer == kRendererVulkan;
     return (g_urpUp.ready && (d3d11 || other)) || (g_up17.ready && (d3d11 || (other && Up17Attachment())));
 }
+bool UrpPostlessTaaAvailable() { return g_postless.installed; }
 bool UrpForceTaaAvailable() { return g_urpForce.hooked || g_urp14Force.origCamera != nullptr || KuroForceTaaAvailable(); }

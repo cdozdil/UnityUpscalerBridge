@@ -65,6 +65,9 @@ static const struct GameDefaults
     { L"Frontier_Hunter.exe", kForceTaa },
     // Between Horizons (demo): URP 12; its holograms are transparent and write depth, after URP's depth texture is made
     { L"Between Horizons Demo.exe", kLateDepth },
+    // Beat Saber: URP 17 in VR (single-pass instanced) with MSAA and no post-processing; the bridge's TAA runs before
+    // its own bloom (MainEffect), one eye at a time
+    { L"Beat Saber.exe", kForceTaa | kObjectMotion },
 };
 static const GameDefaults* g_gameDefaults;
 
@@ -508,7 +511,8 @@ static void DrawStatusTab(void*)
                HdrpForceTaaAvailable(),
            "Ticked: PPv1, PPv2, URP, HDRP and built-in pipeline games without a TAA option\n"
            "get TAA, which the bridge hands to OptiScaler (built-in: the main\n"
-           "camera, TAA of the bridge's own). Not with MSAA. Changes the game's look.");
+           "camera, TAA of the bridge's own; Beat Saber: also in VR). Not with MSAA.\n"
+           "Changes the game's look.");
     toggle("TAA on stacked cameras (URP 14+)", g_opt.urpStackTaa, "UrpStackTaa", UrpStackTaaAvailable(),
            "Ticked: URP's TAA also runs on a base camera with overlay cameras\n"
            "stacked on it (URP turns it off there), or with the game's dynamic\n"
@@ -541,7 +545,8 @@ static void DrawStatusTab(void*)
                "most distant pixels of cameras with a far plane 100 000x the near).");
     // Camera motion rebuilt from depth, objects' own kept: URP 12-13's motion pass, or Unity's for PPv1 / PPv2
     toggle("Object motion over rebuilt camera motion (URP 10-13 / PPv1 / PPv2)", g_opt.objectMotion, "ObjectMotion",
-           Urp10ObjectMotionAvailable() || Ppv1RebuildAvailable() || Ppv2RebuildAvailable(),
+           Urp10ObjectMotionAvailable() || Ppv1RebuildAvailable() || Ppv2RebuildAvailable() ||
+               MoverMotionAvailable(),
            "Ticked: camera motion is rebuilt from depth for every pixel and\n"
            "objects moving on their own keep their motion (D3D11 / D3D12).\n"
            "URP 12-13: from URP's own motion pass (made for XR, never run on\n"
@@ -553,6 +558,8 @@ static void DrawStatusTab(void*)
            "experimental, D3D11). Animated characters move as a whole.\n"
            "PPv1 / PPv2: from Unity's motion vectors, where an exact zero\n"
            "counts as missing (surfaces Unity leaves without motion).\n"
+           "Beat Saber: notes, bombs, debris, walls and sabers get their\n"
+           "motion from their transforms (its shaders draw none).\n"
            "Unticked: URP 10-13: camera motion only; PPv1 / PPv2: as the\n"
            "option above decides.");
     toggle("Motion for transparents that write depth (URP 12-13)", g_opt.lateDepth, "LateDepth",
@@ -609,7 +616,9 @@ static void DrawStatusTab(void*)
         }
         a.ItemTooltip("Below 1.00: URP renders at this scale and the TAA frame is\n"
                       "upscaled to the output by OptiScaler\n"
-                      "(needs TAA, the game's or Force TAA).\n1.00: off.");
+                      "(needs TAA, the game's or Force TAA).\n"
+                      "Beat Saber in VR: replaces the game's resolution slider; the\n"
+                      "eye textures stay at full size.\n1.00: off.");
     }
     toggle("HDRP FSR 1 -> TAAU (experimental)", g_opt.fsr1Taau, "Fsr1ToTaau", Fsr1SwapAvailable(),
            "Ticked: when the game uses HDRP's FSR 1 with TAA, TAA upscales to\n"

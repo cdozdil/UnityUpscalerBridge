@@ -286,6 +286,27 @@ Option's cockpit screens): it is not forced. Nor is any camera drawing into a te
 height while the view (a camera drawing to the screen) runs TAA: such screens come and go, and creating and freeing an
 upscaler each time stalls the game. Without a view the small picture may be the game itself, so it keeps TAA.
 
+### URP 17 TAA without post-processing (Beat Saber, VR)
+
+_Source: urp.cpp, before g_postless; ngx.cpp, before g_slices_
+
+URP runs TAA inside post-processing, so a camera without it never gets TAA; Beat Saber (URP 17.3, D3D11, OpenXR
+single-pass instanced) turns post-processing off on every camera, does its own bloom in a renderer feature
+(MainEffectPostRenderPass, at BeforeRenderingPostProcessing) and ships no URP TAA shader. With ForceTaa (on by default
+for it), the camera its MainEffect draws for (an enabled MainEffectController, MainEffectRendererFeature.ResolveController)
+gets TAA mode and one MSAA sample after CreateCameraData, and IsTemporalAAEnabled answers yes for it (TAA mode, one
+sample, TAA history, base camera, UniversalRenderer). URP then jitters it, one jitter matrix in front of both eyes'
+projections, and records its depth copy and motion-vector pass. Other post-less cameras are no longer forced: forcing
+only cost them their MSAA.
+
+Right after URP's motion-vector pass for that camera, a plugin event copies its depth input and its bound target (the
+motion vectors) slice by slice into textures of ours: the render graph may reuse both after their last declared use,
+before MainEffect's pass. At the start of MainEffect's bloom pass (its colour from the pass data), or of its plain pass
+when the game's main effect is off (the bound render target), the NGX event resolves the camera colour in place: each
+slice (eye) is copied into a texture of ours, evaluated by its own feature (the camera's key + slice) into an output of
+ours, and copied back. Bloom and the rest of the game's frame follow unchanged. D3D11 only. This is native resolution
+(DLAA); below it see "Upscaling in VR". Moving objects: "Object motion from transforms".
+
 ### URP 17 Compatibility Mode
 
 _Source: urp.cpp, before g_compat_
@@ -494,6 +515,89 @@ one mesh stacked at one spot (shapez 2's hub portal layers) otherwise swapped, a
 showed as motion.
 Instances without a match keep their current matrix (no motion). Only materials whose shader has a MotionVectors pass
 are changed: URP draws object motion with that pass only.
+
+### Upscaling in VR (Beat Saber)
+
+_Source: urp.cpp, before HookedSetRenderScale / HookedPostlessFinal; ngx.cpp, EvaluateSlices, flipcopy.hlsl_
+
+Beat Saber's resolution slider (0.8 at the lowest) sets the URP asset's render scale and
+XRSettings.eyeTextureResolutionScale; in VR URP applies it as the XR display's render-target scale
+(XRSystem.SetRenderScale, for every camera), so the eye textures themselves shrink and the compositor stretches them.
+With the bridge's UrpRenderScale below 1, while its TAA runs on the game's camera (within the last 2 s),
+SetRenderScale is held at 1 (and the XR setting with it): the eye textures stay at full size and the game's slider has
+no effect. The camera's own size is scaled by UrpRenderScale instead, on the first IsTemporalAAEnabled of its setup
+(CalculateJitterMatrix: after UpdateCameraData copied the eye texture's size into the camera target descriptor, before
+the jitter, the TAA history and every attachment are sized from it); only for texture arrays (single-pass VR), the
+desktop camera keeps URP's own scaling. NGX then does not run before MainEffect: the game's bloom runs at render size
+on the jittered frame (with its own alpha), and URP's final blit stretches the frame into the eye texture, over which
+NGX writes each eye upscaled from the frame, its depth and motion vectors (the slice capture). The frame and the eye
+texture have opposite UV origins (URP's blit flips, GetFinalBlitScaleBias): the upscaled eye is turned upright
+(flipcopy.hlsl) before it is copied in. A final blit that converts to sRGB is left to URP. Output through typeless
+textures of ours (an sRGB eye texture cannot be a UAV) copied into the eye's slice.
+
+### Texture mip bias while upscaling (Beat Saber)
+
+_Source: mipbias.cpp; urp.cpp, PostlessShrink_
+
+Rendered at UrpRenderScale, textures pick mips for the smaller size and the upscaled image comes out soft. While the VR
+path upscales, every loaded Texture2D with mips gets log2(render scale) added to its own Texture.mipMapBias (the
+sampler's LOD bias on D3D11): -0.51 at 0.70, -1 at 0.50. Found with Resources.FindObjectsOfTypeAll(Texture2D) (its
+System.Type from Type.GetType, resolved on the main thread on first use): when the bias changes, and after each scene
+load (SceneManager.Internal_SceneLoaded, pre-hook) right away and again 3 s later, when Beat Saber's Addressables have
+loaded the environment. Each texture's own value is kept (a GC handle keeps its managed object, so the pointer stays
+valid; destroyed ones are dropped) and put back when upscaling stops (UrpRenderScale back to 1, or no VR camera). URP's
+own global mip bias, for shaders built on its sampling macros, comes in VR from the TAA settings only: the camera
+data's taaSettings.m_MipBias gets the same value.
+
+### Object motion from transforms (Beat Saber)
+
+_Source: objmotion.cpp, objmotion.hlsl_
+
+Beat Saber's shaders have no MotionVectors pass, so URP's motion vectors hold camera motion only and notes ghosted
+under the upscaler. Its moving gameplay objects register themselves as they update (pre-hooks: NoteController /
+BurstSliderGameNoteController.ManualUpdate for notes, bombs and chain links, NoteDebris.Update, ObstacleController
+.ManualUpdate, Saber.ManualUpdate). The first time the camera's motion-vector pass runs in a frame (Time.frameCount),
+each one's localToWorldMatrix is read as rendered; with last frame's (only if it updated then too, and moved less than
+3 m: a pooled object reused elsewhere gets none) it gives a rigid motion. A box in the object's own space says which
+pixels are it: a note's transform (_noteTransform) +-0.33 (the cube is 0.5 across at scale 1, chain links scale it), a
+debris half +-0.42 around its transform, a wall its StretchableObstacle._bounds plus 6 cm, a saber the box around its
+handle, blade bottom and top (their transforms' positions in the saber's space) plus 6 cm.
+
+Per view (eye), from URP's per-view matrices (MotionVectorsPersistentData, GPU projections without jitter): current
+view -> object space, and current view -> the point's place last frame -> last frame's view, in double on the CPU. In
+the slice capture, objmotion.hlsl rebuilds each pixel's view position from depth (as the camera-motion rebuild does)
+and takes the first box that holds it (sabers, then notes, debris, walls): that object's motion, in URP's encoding,
+replaces URP's camera motion there. Up to 128 objects. Arcs (sliders, rebuilt meshes) and the environment keep camera
+motion.
+
+Right motion alone still ghosted, in two ways seen in captured frames (below). Where a block had flown past, FSR 4 went
+on showing it for about 15 frames. So a pixel that shows no object, but where last frame's motion leads to a fast one
+(over 1.5 pixels a frame of its own), gets motion that leads off the picture: upscalers take it as new. The same goes for
+an object without a previous place, such as the halves of a cut note.
+
+### Fast objects held to the frame's colours (Beat Saber)
+
+_Source: rectify.hlsl, objmotion.hlsl; ngx.cpp, EvaluateSlices_
+
+Notes are shiny: flying past, their reflections slide over their faces. No motion vector describes that, and upscalers
+averaged them into a flat colour. A reactive mask changed nothing on FSR 4 (the same frames evaluated with and without).
+So objmotion.hlsl also writes how fast an object moves on screen, on its own, per pixel (second channel: the same, falling
+to nothing over 24 frames). After the upscaler, pixels within about 30 render pixels of a fast object are clamped to the
+colours the frame it was given shows in 3x3 pixels around them. Edges have both sides' colours there and stay smooth. Slow,
+distant objects keep the upscaler's result.
+
+Blocks' reflections in the mirror floor lie on a surface with depth and motion of its own. For pixels near the mirror's
+plane (Mirror.ResolveActiveMirror, its _reflectionPlaneTransform) the line of sight is mirrored and tested against the
+objects' boxes, walls left out; a hit gets the clamp only, its motion stays the floor's.
+
+### Frame capture
+
+_Source: capture.cpp; tools/frame_compare.py_
+
+A file UnityUpscalerBridge.capture next to the plugin (text: "frames=40", or "frames=80 eyes=1") captures that many
+frames of Beat Saber's path: colour, depth, motion vectors (the game's and the bridge's) and the output, before and after
+the clamp above. The staging textures are made first, 45 frames pass, then the frames are taken and written at the end, so
+that the motion between them is the game's own. The result is in UnityUpscalerBridge_capture, frames.jsonl written last.
 
 ## Runtime
 

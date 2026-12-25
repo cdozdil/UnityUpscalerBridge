@@ -1,5 +1,32 @@
 # Changelog
 
+**Unreleased**
+- Beat Saber 1.47.0 (URP 17, VR, single-pass instanced, no post-processing; 1.40.8, on the built-in pipeline, does not
+  work): the bridge's TAA runs on its main camera before the game's own bloom, at native resolution (DLAA), one eye at a time. `ForceTaa` on by default for it; its MSAA is
+  turned off on that camera. URP jitters the camera and renders motion vectors and depth for it; both are copied out
+  per eye right after URP's motion-vector pass, and each eye has its own upscaler feature. D3D11.
+- Beat Saber: the game keeps glow in the colour's alpha (its bloom weighs by it); the upscaled colour goes back with
+  the game's alpha (`restorealpha.hlsl`), else the whole view bloomed white.
+- Beat Saber: notes, bombs, chain links, cut debris, walls and sabers get their own motion (`ObjectMotion`, on by
+  default for it): their shaders draw none, so it comes from their transforms this frame and last, applied per eye
+  where depth shows them (`objmotion.cpp` / `objmotion.hlsl`).
+- Beat Saber: no more trails where a block flew past. FSR 4 kept showing it for about 15 frames; the pixels a fast
+  object has just uncovered now get motion that leads off the picture, so upscalers start them afresh. The halves of a
+  cut note start the same way.
+- Beat Saber: the reflections on blocks flying past no longer lag (upscalers averaged them into a flat colour), nor do
+  blocks' reflections in the mirror floor: around fast objects the upscaler's output is held to the colours of the
+  current frame (`rectify.hlsl`). With FSR 4 at 0.70, pixels visibly off near moving objects went from up to 3.5 % to at most
+  0.04 %; also tried with FSR 3.1 and XeSS. Measured with a simulated headset; also played in a real one.
+- Frame capture (D3D11, Beat Saber's path): a file `UnityUpscalerBridge.capture` next to the plugin writes the next
+  frames' upscaler inputs and outputs to files; `tools/frame_compare.py` measures ghosting in them and makes comparison
+  pictures.
+- Beat Saber in VR: upscaling with `UrpRenderScale` (the game's own slider stops at 0.8). The eye textures stay at
+  full size (the game's slider is held off meanwhile); the camera renders at the bridge's scale and NGX upscales each
+  eye into the eye texture after the game's bloom, turned upright on the way.
+- Beat Saber in VR, while upscaling: textures get a mip bias of log2(render scale) (each mipmapped texture's own
+  `mipMapBias`, found again after scene loads, given back when upscaling stops; URP's global mip bias too).
+- URP 17 Force TAA leaves a camera without post-processing alone (it cannot run URP's TAA): it keeps its MSAA.
+
 **0.5.2**
 - REPLACED (Sad Cat Studios' own render pipeline): its TAA goes to the upscaler, at native resolution (DLAA). The game
   has no motion vectors; camera motion is rebuilt from depth, as the game's own TAA does (tested on D3D11). `Hudless`:

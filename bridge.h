@@ -206,6 +206,11 @@ struct Frame
     void* depthGlobal; // PPv2: the global depth, taken when its TAA draw binds no depth buffer
     bool orthographic; // the camera is (SetCamera)
     MvRebuild rebuild; // URP 17: set at record time, used by the rebuild event (mvfix.cpp)
+    // D3D11, URP 17 without post-processing (Beat Saber): color is also the output, a texture array in single-pass VR
+    // (one slice per eye, a feature each) or a plain texture, evaluated slice by slice; depth and motion vectors are
+    // the slice capture's (IssueSliceCaptureEvent). color null: the render target bound when the event runs.
+    bool slices;
+    bool flipOutput; // slices into another texture: written upside down (URP's final blit into the eye texture flips)
 };
 
 // One NGX feature per camera: games render several HDRP cameras per frame (Sons of the Forest: the DLSS camera plus
@@ -406,6 +411,11 @@ int MainThreadRenderer(); // main thread: UnityRenderer(), else SystemInfo.graph
 float RenderFraction(uint32_t outW, uint32_t outH, uint32_t quality);
 void IssueEvent(void* cmd, void(__stdcall* callback)(int, void*), int eventId, void* data);
 void IssueNgxEvent(void* cmd, Frame* frame);
+// Main thread, D3D11: right after URP's motion-vector pass, its depth input and its bound target (the motion vectors)
+// copied slice by slice into textures of ours, for a later `slices` frame of the same key (camera); `motion` (optional):
+// object motion added per slice (objmotion.cpp).
+struct ObjectMotion;
+void IssueSliceCaptureEvent(void* cmd, const void* key, void* depth, const ObjectMotion* motion);
 void __stdcall OnRenderEvent(int, void* data);
 // textures.cpp
 void* NativeTexture(void* texture); // main thread; waits for Unity's render thread
@@ -435,6 +445,39 @@ bool InstanceMotionAvailable();
 using Mat4 = double[4][4];                         // rows and columns
 void MatMul(const Mat4 a, const Mat4 b, Mat4 out); // out = a b (out may be a or b)
 bool Invert(const Mat4 m, Mat4 out);               // false if singular
+// objmotion.cpp: Beat Saber's moving objects (notes, bombs, debris, walls, sabers) given their own motion, from their
+// transforms and the depth buffer (objmotion.hlsl). Per view (eye): the camera's terms and each object's matrices.
+constexpr unsigned kMaxMovers = 128, kMoverRows = 8;
+struct ObjectMotion
+{
+    unsigned views, count, solid; // count: objects, the same for every view; solid: the first ones, without the walls
+    float mirror[2][4], reflect[2][12]; // per view: the mirror floor's plane, view -> mirrored view (rows 0-2)
+    float p0[2][4], p1[2][4], q[2][12]; // per view: projection terms, previous projection rows 0, 1, 3 (as MvRebuild)
+    float rows[2][kMaxMovers * kMoverRows][4]; // per view and object: view -> object, view -> previous view, box
+};
+void InstallMoverMotion();      // install thread, attached: Beat Saber's classes hooked
+bool MoverMotionAvailable();    // the hooks are in
+// Main thread: this frame's moving objects for a camera with these per-view GPU projections (no jitter) and views,
+// this frame and last; false when there is nothing to add.
+bool FillObjectMotion(ObjectMotion& out, unsigned views, const Mat4* proj, const Mat4* view, const Mat4* prevProj,
+                      const Mat4* prevView);
+// Render thread, D3D11: `out` = `mv` with the objects' motion where depth shows them, for one view; `moving` (R8G8):
+// how fast they move there and moved lately (rectify.hlsl), `before` last frame's or null.
+bool ApplyObjectMotion(ID3D11DeviceContext* ctx, const ObjectMotion& m, unsigned view, ID3D11Texture2D* depth,
+                       ID3D11Texture2D* mv, ID3D11Texture2D* out, ID3D11Texture2D* moving,
+                       ID3D11Texture2D* before);
+
+// capture.cpp (render thread, D3D11): the upscaler's inputs and output of the next frames written to files, asked for by
+// a file next to the plugin (tools/frame_compare.py reads them).
+struct CaptureImage
+{
+    const char* name;
+    ID3D11Texture2D* texture; // null: left out
+};
+bool CaptureActive();
+void CaptureFrame(ID3D11DeviceContext* ctx, const Frame& f, unsigned slice, unsigned slices,
+                  std::initializer_list<CaptureImage> images, const ObjectMotion* motion);
+
 // The shader's constants from a camera's GPU projection (no jitter) and view, this frame and last; false if singular.
 bool FillRebuild(MvRebuild& r, const Mat4 proj, const Mat4 view, const Mat4 prevProj, const Mat4 prevView,
                  float threshold);
@@ -512,6 +555,10 @@ bool Ppv1Hooked();
 bool Ppv1RebuildAvailable(); // PPv1 TAA with CameraMotionVectors (camera matrices found, SetProjectionMatrix hooked)
 bool Ppv1Forceable();        // Force TAA can turn v1's own TAA on
 bool Ppv1TaaRecent();        // main thread: v1's own TAA ran within the last second (built-in TAA stays out)
+// mipbias.cpp: Texture.mipMapBias of the game's mipmapped textures while the bridge upscales (Beat Saber in VR)
+void InstallMipBias();          // install thread, attached
+bool MipBiasReady();            // main thread: resolves what the search needs on first use
+void MipBiasUpdate(float bias); // main thread, every frame: log2(render scale) while upscaling, else 0 (own values back)
 // urp10.cpp
 void InstallUrp10Taa(void* cameraData); // URP 10-13 Force TAA: jitter, depth rebuild, NGX before post-processing
 bool Urp10TaaHooked();
@@ -535,6 +582,7 @@ bool UrpStpHooked();
 bool UrpTaaHooked();
 bool Urp17TaaHooked(); // URP 17's render-graph TAA (the motion vector options)
 bool UrpForceTaaAvailable();
+bool UrpPostlessTaaAvailable(); // URP 17 TAA on Beat Saber's camera, which has no post-processing
 bool UrpUpscaleAvailable();
 bool UrpStackTaaAvailable();
 bool UrpOverlayUiAvailable();

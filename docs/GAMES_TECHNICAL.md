@@ -86,6 +86,7 @@ except where the game needs compute shaders, which Unity builds per API (NEBULOU
 | Occupy Mars: The Game | 2021.3 | Built-in + PPv2 | Mono | TAA (as DLAA) | D3D11 | | Player report with log (3840x2160, RX 9070 XT, 0.5.1, OptiScaler 10 nightly). Reflex's low latency mode turned on without errors; frame generation works per the player. Ships PPv1 too |
 | GTFO | 2019.4 | Built-in + PPv2 | IL2CPP | TAA (as DLAA) | D3D11 | | PPv2's `jitter` is static (0.5.2). In game its TAA draw binds no depth buffer: the shader's inputs are logged and the global `_CameraDepthTexture` (16-bit colour) taken. Reflex works; Hudless textures created, not checked on screen; upscaling not tried |
 | REPLACED | 6000.0 | Sad Cat Studios' own SRP (`ScsRenderPipeline`) | IL2CPP | TAA (as DLAA) | D3D11 | D3D11, D3D12, Vulkan | `TaaPass.Encode` (compute) is recorded as usual and NGX writes over its output. No motion vectors in the game: rebuilt from depth and `FrameRenderingParams`' matrices. TAA can be off per scene (volume settings); not run in the menu. `Hudless`: the present pass runs once more before `UIRenderPipeline.Render` |
+| Beat Saber (1.47.0) | 6000.3 | URP 17 | Mono | TAA (the bridge's own via `ForceTaa`; as DLAA, or upscaled with `UrpRenderScale`; `ObjectMotion`), one eye at a time | D3D11 (OpenXR, single-pass instanced) | D3D11 | No post-processing and no motion vectors of its own; bloom is the game's (MainEffect). OptiScaler's menu is only in the desktop window. VR-less with the launch argument `fpfc`: DLAA. DESIGN.md: "URP 17 TAA without post-processing", "Upscaling in VR", "Object motion from transforms" |
 
 ## Reported by users (0.4.8)
 
@@ -118,6 +119,7 @@ Not working at 0.4.8:
 
 | Game | Unity | Pipeline | Why |
 |---|---|---|---|
+| Beat Saber 1.40.8 (1.47.0 works) | 2022.3 | Built-in | `ForceTaa`, on by default for the game's exe, turns its MSAA off and then takes one eye only (single-pass instanced VR). BSIPA 4.3 also takes OptiScaler's files in the game folder for an invalid installation and loads no mods |
 | Viewfinder | 2022.3 | URP 14 (modified) | No TAA option and post-processing is off on every camera; `ForceTaa` cannot help: the build has no URP camera motion-vector shader |
 | Golden Light | 2021.2 | URP 12 | URP before 14 has no TAA (FXAA / SMAA only). Not tried with 0.4.9's URP 10-13 Force TAA (as Neon White), which may change that |
 | DREDGE | 2021.3 | URP 12 | 32-bit game (OptiScaler and the bridge are 64-bit); URP 12 also has no TAA |

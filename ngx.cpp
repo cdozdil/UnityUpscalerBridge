@@ -1,6 +1,9 @@
 // ngx.cpp: NGX provider lookup and init, render sizing, per-camera features, D3D11/D3D12 evaluation, output twins,
 // plugin and copy events.
 #include "bridge.h"
+#include "restorealpha_cs.h" // kRestoreAlphaCs: restorealpha.hlsl, compiled by build.bat
+#include "flipcopy_cs.h"  // kFlipCopyCs: flipcopy.hlsl, compiled by build.bat
+#include "rectify_cs.h"   // kRectifyCs: rectify.hlsl, compiled by build.bat
 
 IUnityGraphicsD3D12v2* g_d3d12;
 static wchar_t g_ngxPath[MAX_PATH];
@@ -850,6 +853,431 @@ static Twin12* Dx12Twin(ID3D12Resource* out)
     return slot;
 }
 
+// --- Slice by slice (D3D11): texture arrays of single-pass VR, one eye per slice ---
+// NGX takes 2D textures: each slice is copied into a texture of ours, evaluated by a feature of its own (the camera's
+// key + slice) into an output of ours, and copied back into the slice. Depth and motion vectors are copied out right
+// after URP's motion-vector pass (the slice capture): the render graph is free to reuse them after their last declared
+// use, before the pass the evaluation runs in. Render thread.
+constexpr unsigned kMaxSlices = 2;
+struct SliceTex
+{
+    ID3D11Texture2D* tex;
+    D3D11_TEXTURE2D_DESC desc;
+    ID3D11ShaderResourceView* srv; // the passes' views, made on first use
+    ID3D11UnorderedAccessView* uav;
+};
+static struct
+{
+    SliceTex color[kMaxSlices], output[kMaxSlices], depth[kMaxSlices], mv[kMaxSlices], merged[kMaxSlices];
+    SliceTex moving[kMaxSlices];        // motion vectors with object motion added (objmotion.cpp)
+    SliceTex speed[kMaxSlices], speedBefore[kMaxSlices]; // how fast they move, per pixel; last frame's (rectify.hlsl)
+    bool speedOk[kMaxSlices];
+    const void* speedKey; // their camera
+    SliceTex rectified[kMaxSlices];     // the upscaler's output with fast objects held to this frame's colours
+    SliceTex flipped[kMaxSlices];       // the upscaled frame turned upright for the eye texture (flipOutput)
+    ID3D11Texture2D* mvUse[kMaxSlices]; // what the upscaler reads: moving, or mv
+    const void* key; // camera whose depth and motion vectors were captured, until a frame of it uses them
+    unsigned count;  // slices captured
+    ObjectMotion objects; // the moving objects written into `moving` (capture.cpp)
+} g_slices;
+
+static ID3D11Texture2D* Texture2D(void* resource) // not AddRef'd: Unity keeps its textures alive through the event
+{
+    ID3D11Texture2D* t = nullptr;
+    if (resource && SUCCEEDED(static_cast<IUnknown*>(resource)->QueryInterface(IID_PPV_ARGS(&t))))
+        t->Release();
+    return t;
+}
+
+// A 2D texture of ours shaped like one slice (mip 0) of `src`, with `bind`; recreated when that changes.
+static ID3D11Texture2D* SliceTexture(SliceTex& t, ID3D11Texture2D* src, UINT bind,
+                                     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN)
+{
+    D3D11_TEXTURE2D_DESC d;
+    src->GetDesc(&d);
+    d.ArraySize = 1, d.MipLevels = 1, d.MiscFlags = 0, d.CPUAccessFlags = 0, d.Usage = D3D11_USAGE_DEFAULT;
+    d.BindFlags = bind;
+    if (format != DXGI_FORMAT_UNKNOWN)
+        d.Format = format;
+    if (t.tex && !memcmp(&t.desc, &d, sizeof d))
+        return t.tex;
+    if (t.srv)
+        t.srv->Release(), t.srv = nullptr;
+    if (t.uav)
+        t.uav->Release(), t.uav = nullptr;
+    if (t.tex)
+        t.tex->Release(), t.tex = nullptr;
+    ID3D11Device* device = nullptr;
+    src->GetDevice(&device);
+    HRESULT hr = device->CreateTexture2D(&d, nullptr, &t.tex);
+    device->Release();
+    if (FAILED(hr))
+    {
+        Log("slice texture %ux%u format %d bind 0x%X could not be created (0x%08X)", d.Width, d.Height, d.Format, bind,
+            static_cast<unsigned>(hr));
+        return t.tex = nullptr;
+    }
+    t.desc = d;
+    return t.tex;
+}
+
+// A typed format for views of a (possibly typeless or sRGB) colour texture: raw values read and written as they are.
+static DXGI_FORMAT ViewFormat(DXGI_FORMAT f)
+{
+    switch (f)
+    {
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+        return DXGI_FORMAT_R10G10B10A2_UNORM;
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+    case DXGI_FORMAT_R32G32B32A32_FLOAT:
+        return DXGI_FORMAT_R32G32B32A32_FLOAT;
+    case DXGI_FORMAT_R11G11B10_FLOAT:
+    case DXGI_FORMAT_R8G8_UNORM:
+        return f;
+    default:
+        return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+// A compute shader over textures of ours, one per use below; `failed`: it cannot run on this device or these formats.
+struct SlicePass
+{
+    const char* without; // what the picture is like without it, for the log
+    const void* code;
+    size_t size;
+    ID3D11ComputeShader* cs;
+    ID3D11Buffer* constants;
+    bool failed;
+};
+constexpr UINT kSliceConstants = 32;
+
+// Render thread: `out` written by the pass from `in` (null: reads 0). Unity's compute state is put back. False: not done.
+static bool RunSlicePass(ID3D11DeviceContext* ctx, SlicePass& pass, std::initializer_list<SliceTex*> in, SliceTex& out,
+                         const void* constants = nullptr)
+{
+    constexpr UINT kMaxIn = 4;
+    if (pass.failed || in.size() > kMaxIn)
+        return false;
+    ID3D11Device* device = nullptr;
+    ctx->GetDevice(&device);
+    bool ok = pass.cs || SUCCEEDED(device->CreateComputeShader(pass.code, pass.size, nullptr, &pass.cs));
+    if (ok && constants && !pass.constants)
+    {
+        D3D11_BUFFER_DESC d {};
+        d.ByteWidth = kSliceConstants, d.Usage = D3D11_USAGE_DEFAULT, d.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        ok = SUCCEEDED(device->CreateBuffer(&d, nullptr, &pass.constants));
+    }
+    D3D11_SHADER_RESOURCE_VIEW_DESC sv {};
+    sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D, sv.Texture2D.MipLevels = 1;
+    D3D11_UNORDERED_ACCESS_VIEW_DESC uv {};
+    uv.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+    ID3D11ShaderResourceView *srv[kMaxIn] {}, *oldSrv[kMaxIn] {};
+    UINT n = 0;
+    for (SliceTex* t : in)
+    {
+        if (ok && t && !t->srv)
+            sv.Format = ViewFormat(t->desc.Format),
+            ok = sv.Format != DXGI_FORMAT_UNKNOWN && SUCCEEDED(device->CreateShaderResourceView(t->tex, &sv, &t->srv));
+        srv[n++] = t ? t->srv : nullptr;
+    }
+    if (ok && !out.uav)
+        uv.Format = ViewFormat(out.desc.Format),
+        ok = uv.Format != DXGI_FORMAT_UNKNOWN && SUCCEEDED(device->CreateUnorderedAccessView(out.tex, &uv, &out.uav));
+    device->Release();
+    if (!ok)
+    {
+        pass.failed = true;
+        Log("slices: a shader or view could not be created (output format %d): %s", out.desc.Format, pass.without);
+        return false;
+    }
+    if (constants)
+        ctx->UpdateSubresource(pass.constants, 0, nullptr, constants, 0, 0);
+    ID3D11ComputeShader* oldCs = nullptr;
+    ID3D11UnorderedAccessView* oldUav = nullptr;
+    ID3D11Buffer* oldCb = nullptr;
+    ctx->CSGetShader(&oldCs, nullptr, nullptr);
+    ctx->CSGetShaderResources(0, n, oldSrv);
+    ctx->CSGetUnorderedAccessViews(0, 1, &oldUav);
+    ctx->CSGetConstantBuffers(0, 1, &oldCb);
+    ctx->CSSetShader(pass.cs, nullptr, 0);
+    ctx->CSSetUnorderedAccessViews(0, 1, &out.uav, nullptr); // before the inputs: one may be bound for writing still
+    ctx->CSSetShaderResources(0, n, srv);
+    if (constants)
+        ctx->CSSetConstantBuffers(0, 1, &pass.constants);
+    ctx->Dispatch((out.desc.Width + 7) / 8, (out.desc.Height + 7) / 8, 1);
+    ctx->CSSetShader(oldCs, nullptr, 0);
+    ctx->CSSetUnorderedAccessViews(0, 1, &oldUav, nullptr);
+    ctx->CSSetShaderResources(0, n, oldSrv);
+    ctx->CSSetConstantBuffers(0, 1, &oldCb);
+    for (IUnknown* u : { static_cast<IUnknown*>(oldCs), static_cast<IUnknown*>(oldUav), static_cast<IUnknown*>(oldCb),
+                         static_cast<IUnknown*>(oldSrv[0]), static_cast<IUnknown*>(oldSrv[1]),
+                         static_cast<IUnknown*>(oldSrv[2]), static_cast<IUnknown*>(oldSrv[3]) })
+        if (u)
+            u->Release();
+    return true;
+}
+
+// restorealpha.hlsl: the upscaler's RGB with the frame's own alpha (Beat Saber's bloom weighs by alpha, which the
+// upscaler does not hand back: the whole view bloomed white).
+static SlicePass g_keepAlpha { "the upscaler's alpha goes back", kRestoreAlphaCs, sizeof kRestoreAlphaCs };
+// flipcopy.hlsl: upside down.
+static SlicePass g_flipCopy { "output left upside down", kFlipCopyCs, sizeof kFlipCopyCs };
+// rectify.hlsl: fast objects held to this frame's colours.
+static SlicePass g_rectify { "reflections on fast objects lag behind", kRectifyCs, sizeof kRectifyCs };
+
+static void CopySlice(ID3D11DeviceContext* ctx, ID3D11Texture2D* dst, UINT dstSub, ID3D11Texture2D* src, UINT srcSub)
+{
+    ctx->CopySubresourceRegion(dst, dstSub, 0, 0, 0, src, srcSub, nullptr);
+}
+
+static struct SliceCaptureJob
+{
+    const void* key;
+    void* depth;
+    ObjectMotion motion; // count 0: none
+} g_captureJobs[8];
+static unsigned g_captureIndex; // main thread
+
+static void __stdcall OnSliceCaptureEvent(int, void* data)
+{
+    auto* job = static_cast<SliceCaptureJob*>(data);
+    void* native = ResolveTexture(job->depth);
+    if (g_disabled || !native || RenderThreadApi(native) != 11)
+        return;
+    ID3D11Texture2D* depth = Texture2D(native);
+    if (!depth)
+        return;
+    ID3D11Device* device = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    depth->GetDevice(&device);
+    device->GetImmediateContext(&ctx);
+    device->Release();
+    ID3D11RenderTargetView* rtv = nullptr;
+    ID3D11Resource* bound = nullptr;
+    ctx->OMGetRenderTargets(1, &rtv, nullptr); // the motion-vector pass's colour attachment
+    if (rtv)
+        rtv->GetResource(&bound), rtv->Release();
+    if (bound)
+        bound->Release(); // the render graph keeps it alive through the pass
+    ID3D11Texture2D* mv = Texture2D(bound);
+    D3D11_TEXTURE2D_DESC dd {}, md {};
+    depth->GetDesc(&dd);
+    if (mv)
+        mv->GetDesc(&md);
+    unsigned n = (std::min)({ dd.ArraySize, md.ArraySize, kMaxSlices });
+    bool ok = mv && n && dd.SampleDesc.Count == 1 && md.SampleDesc.Count == 1 && dd.Width == md.Width &&
+              dd.Height == md.Height;
+    static bool logged; // render thread
+    if (!logged && (logged = true))
+        Log("slice capture: depth %p %ux%u x%u format %d samples %u bind 0x%X, motion vectors %p %ux%u x%u format %d "
+            "samples %u%s",
+            depth, dd.Width, dd.Height, dd.ArraySize, dd.Format, dd.SampleDesc.Count, dd.BindFlags, mv, md.Width,
+            md.Height, md.ArraySize, md.Format, md.SampleDesc.Count, ok ? "" : ": unusable, frames skipped");
+    // Ours are read by the upscaler only: shader resources, except a depth format that cannot be one.
+    UINT depthBind = (dd.BindFlags & D3D11_BIND_SHADER_RESOURCE)
+                         ? D3D11_BIND_SHADER_RESOURCE
+                         : dd.BindFlags & (D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_RENDER_TARGET);
+    g_slices.key = nullptr, g_slices.count = 0;
+    g_slices.objects.views = 0;
+    if (CaptureActive() && job->motion.count)
+        g_slices.objects = job->motion;
+    for (unsigned s = 0; ok && s < n; s++)
+    {
+        ID3D11Texture2D* d = SliceTexture(g_slices.depth[s], depth, depthBind);
+        ID3D11Texture2D* m = SliceTexture(g_slices.mv[s], mv, D3D11_BIND_SHADER_RESOURCE);
+        if (!d || !m)
+            break;
+        CopySlice(ctx, d, 0, depth, D3D11CalcSubresource(0, s, dd.MipLevels));
+        CopySlice(ctx, m, 0, mv, D3D11CalcSubresource(0, s, md.MipLevels));
+        g_slices.mvUse[s] = m;
+        std::swap(g_slices.speed[s], g_slices.speedBefore[s]);
+        bool before = g_slices.speedOk[s] && g_slices.speedKey == job->key &&
+                      g_slices.speedBefore[s].desc.Width == md.Width && g_slices.speedBefore[s].desc.Height == md.Height;
+        g_slices.speedOk[s] = false;
+        if (job->motion.count && s < job->motion.views)
+        {
+            constexpr UINT kBind = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+            ID3D11Texture2D* moving = SliceTexture(g_slices.moving[s], mv, kBind);
+            ID3D11Texture2D* speed = SliceTexture(g_slices.speed[s], mv, kBind, DXGI_FORMAT_R8G8_UNORM);
+            if (moving && speed && ApplyObjectMotion(ctx, job->motion, s, d, m, moving, speed,
+                                                     before ? g_slices.speedBefore[s].tex : nullptr))
+                g_slices.mvUse[s] = moving, g_slices.speedOk[s] = true;
+        }
+        g_slices.key = job->key, g_slices.count = s + 1;
+    }
+    g_slices.speedKey = job->key;
+    ctx->Release();
+}
+
+void IssueSliceCaptureEvent(void* cmd, const void* key, void* depth, const ObjectMotion* motion)
+{
+    SliceCaptureJob& job = g_captureJobs[g_captureIndex++ % 8];
+    job.key = key, job.depth = depth;
+    job.motion.count = job.motion.views = 0;
+    if (motion && motion->count)
+        memcpy(&job.motion, motion, sizeof job.motion);
+    IssueEvent(cmd, &OnSliceCaptureEvent, kNgxEvent + 3, &job);
+}
+
+// The typeless format of a colour format's group: a texture of ours that can be a UAV and still copies into the game's
+// (an sRGB eye texture has no UAV).
+static DXGI_FORMAT TypelessOf(DXGI_FORMAT f)
+{
+    switch (f)
+    {
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        return DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        return DXGI_FORMAT_B8G8R8A8_TYPELESS;
+    case DXGI_FORMAT_B8G8R8X8_UNORM:
+    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+        return DXGI_FORMAT_B8G8R8X8_TYPELESS;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        return DXGI_FORMAT_R16G16B16A16_TYPELESS;
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+        return DXGI_FORMAT_R10G10B10A2_TYPELESS;
+    default:
+        return f;
+    }
+}
+
+// The render target bound right now (a raster pass's attachment), not AddRef'd.
+static ID3D11Resource* BoundTarget(ID3D11DeviceContext* ctx)
+{
+    ID3D11RenderTargetView* rtv = nullptr;
+    ID3D11Resource* bound = nullptr;
+    ctx->OMGetRenderTargets(1, &rtv, nullptr);
+    if (rtv)
+        rtv->GetResource(&bound), rtv->Release();
+    if (bound)
+        bound->Release(); // the render graph keeps it alive through the pass
+    return bound;
+}
+
+// color: the frame (bound render target if null); output: the same texture (in place, the game's alpha kept), or with
+// boundOutput the render target bound now (upscaling into the eye texture).
+static void EvaluateSlices(const Frame& f)
+{
+    static bool skipLogged; // render thread
+    if (g_slices.key != f.key || !g_slices.count || !g_slices.depth[0].tex)
+    {
+        if (!skipLogged && (skipLogged = true))
+            Log("%s: no depth / motion vectors captured for camera %p this frame, frame skipped", f.source, f.key);
+        return;
+    }
+    ID3D11Device* device = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    g_slices.depth[0].tex->GetDevice(&device);
+    device->GetImmediateContext(&ctx);
+    device->Release();
+    ID3D11Resource* bound = BoundTarget(ctx);
+    ctx->Release();
+    ID3D11Texture2D* color = Texture2D(f.color ? f.color : bound);
+    ID3D11Texture2D* target = f.boundOutput ? Texture2D(bound) : color;
+    bool inPlace = color == target;
+    D3D11_TEXTURE2D_DESC cd {}, td {};
+    if (color)
+        color->GetDesc(&cd);
+    if (target)
+        target->GetDesc(&td);
+    unsigned n = (std::min)({ cd.ArraySize, td.ArraySize, g_slices.count });
+    static const char* logged[4]; // render thread: each source once
+    for (const char*& l : logged)
+        if (l == f.source)
+            break;
+        else if (!l)
+        {
+            l = f.source;
+            Log("%s: colour %p %ux%u x%u format %d samples %u (%s) -> %s %p %ux%u x%u format %d samples %u, evaluated "
+                "slice by slice (%u)",
+                f.source, color, cd.Width, cd.Height, cd.ArraySize, cd.Format, cd.SampleDesc.Count,
+                f.color ? "pass data" : "bound render target", inPlace ? "in place" : "bound target", target, td.Width,
+                td.Height, td.ArraySize, td.Format, td.SampleDesc.Count, n);
+            break;
+        }
+    if (!color || !target || !n || cd.SampleDesc.Count != 1 || td.SampleDesc.Count != 1 || cd.Width != f.init.inW ||
+        cd.Height != f.init.inH || td.Width != f.init.outW || td.Height != f.init.outH ||
+        cd.Width != g_slices.depth[0].desc.Width || cd.Height != g_slices.depth[0].desc.Height)
+        return;
+    if (!g_ngx.params && !(DetectApi(color) && InitNgx(color)))
+        return;
+    if (g_d3d12 || g_vulkan)
+        return;
+    for (unsigned s = 0; s < n; s++)
+    {
+        ID3D11Texture2D* in = SliceTexture(g_slices.color[s], color, D3D11_BIND_SHADER_RESOURCE);
+        ID3D11Texture2D* out = SliceTexture(g_slices.output[s], target,
+                                            D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, TypelessOf(td.Format));
+        if (!in || !out)
+            return Disable("slice textures could not be created", 0);
+        CopySlice(g_ngx.context, in, 0, color, D3D11CalcSubresource(0, s, cd.MipLevels));
+        Frame e = f;
+        e.slices = false, e.boundOutput = false;
+        e.color = in, e.output = out, e.depth = g_slices.depth[s].tex, e.mv = g_slices.mvUse[s];
+        e.key = static_cast<const uint8_t*>(f.key) + s;
+        Feature* feature = EnsureFeature(e.key, e.init, g_ngx.context);
+        if (!feature || !Evaluate(e, *feature, g_ngx.context, out))
+            return;
+        // Fast objects: the output held to this frame's colours where one is or just was
+        SliceTex* result = &g_slices.output[s];
+        if (g_slices.speedOk[s] && SliceTexture(g_slices.rectified[s], target,
+                                              D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, TypelessOf(td.Format)))
+        {
+            struct
+            {
+                uint32_t outW, outH, inW, inH;
+                float jitterX, jitterY, unused[2];
+            } c { td.Width, td.Height, cd.Width, cd.Height, f.exec.jitterX, f.exec.jitterY, {} };
+            static_assert(sizeof c == kSliceConstants, "rectify.hlsl's constants");
+            if (RunSlicePass(g_ngx.context, g_rectify, { result, &g_slices.color[s], &g_slices.speed[s] },
+                             g_slices.rectified[s], &c))
+                result = &g_slices.rectified[s];
+        }
+        ID3D11Texture2D* corrected = result->tex;
+        if (inPlace)
+        {
+            bool alpha = ViewFormat(cd.Format) != DXGI_FORMAT_R11G11B10_FLOAT;
+            bool kept = alpha && SliceTexture(g_slices.merged[s], color, D3D11_BIND_UNORDERED_ACCESS) &&
+                        RunSlicePass(g_ngx.context, g_keepAlpha, { &g_slices.color[s], result }, g_slices.merged[s]);
+            if (kept)
+                result = &g_slices.merged[s];
+            static bool alphaLogged; // render thread
+            if (!alphaLogged && (alphaLogged = true))
+                Log("%s: the game's alpha %s", f.source,
+                    kept ? "kept under the upscaled colour" : "NOT kept (the upscaler's alpha goes back)");
+        }
+        else if (f.flipOutput &&
+                 SliceTexture(g_slices.flipped[s], target, D3D11_BIND_UNORDERED_ACCESS, TypelessOf(td.Format)) &&
+                 RunSlicePass(g_ngx.context, g_flipCopy, { result }, g_slices.flipped[s]))
+            result = &g_slices.flipped[s];
+        CopySlice(g_ngx.context, target, D3D11CalcSubresource(0, s, td.MipLevels), result->tex, 0);
+        if (CaptureActive())
+            CaptureFrame(g_ngx.context, e, s, n,
+                         { { "color", in },
+                           { "depth", g_slices.depth[s].tex },
+                           { "mv_camera", g_slices.mv[s].tex },
+                           { "mv", g_slices.mvUse[s] },
+                           { "output", corrected },
+                           { "output_upscaler", corrected != out ? out : nullptr } },
+                         g_slices.objects.views ? &g_slices.objects : nullptr);
+    }
+    g_slices.key = nullptr;
+}
+
 void __stdcall OnRenderEvent(int, void* data)
 {
     if (g_disabled)
@@ -874,6 +1302,8 @@ void __stdcall OnRenderEvent(int, void* data)
             Log("%s: a render buffer had no texture on the render thread, frame skipped", queued.source);
         return;
     }
+    if (queued.slices)
+        return EvaluateSlices(queued);
     static const char* described[8]; // render thread: each source's textures once, as NGX gets them
     for (const char*& d : described)
         if (d == queued.source)
